@@ -3,10 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from app.core.config import settings
 from app.db.database import connect_db, close_db
-from app.api.routes import repos
-from app.api.routes import search
-from app.api.routes import chat, code
-
+from app.api.routes import repos, search, chat
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -29,10 +26,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(repos.router, prefix="/api/repos", tags=["Repositories"])
-app.include_router(search.router, prefix="/api/search", tags=["Search"])
-app.include_router(chat.router, prefix="/api/chat", tags=["Chat"])
-app.include_router(code.router, prefix="/api/code", tags=["Code"])
+app.include_router(repos.router,   prefix="/api/repos",   tags=["Repositories"])
+app.include_router(search.router,  prefix="/api/search",  tags=["Search"])
+app.include_router(chat.router,    prefix="/api/chat",    tags=["Chat"])
 
 @app.get("/")
 async def root():

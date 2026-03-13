@@ -19,6 +19,25 @@ async def chat_with_codebase(
     5. Return answer with file references
     """
 
+    # If question is too long (e.g. pasted code), skip embedding and go direct to Groq
+    if len(question) > 1500:
+        answer = await _call_groq([
+            {
+                "role": "system",
+                "content": "You are a senior software engineer and expert code reviewer. Analyze code and provide detailed, actionable suggestions. Use markdown formatting."
+            },
+            *conversation_history[-6:],
+            {
+                "role": "user",
+                "content": question
+            }
+        ])
+        return {
+            "answer": answer,
+            "referenced_files": [],
+            "chunks_used": 0
+        }
+
     # Step 1 — Retrieve relevant chunks
     search_results = await semantic_search(
         query=question,
@@ -183,19 +202,26 @@ Requirements:
 
 # ── Groq API call ─────────────────────────────────────────────────────────────
 async def _call_groq(messages: List[Dict]) -> str:
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {settings.GROQ_API_KEY}",
-                "Content-Type": "application/json"
-            },
-            json={
-                "model": settings.GROQ_MODEL,
-                "messages": messages,
-                "temperature": 0.2,
-                "max_tokens": 2048
-            }
-        )
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
+    import asyncio
+    for attempt in range(3):
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {settings.GROQ_API_KEY}",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": settings.GROQ_MODEL,
+                    "messages": messages,
+                    "temperature": 0.2,
+                    "max_tokens": 2048
+                }
+            )
+            if response.status_code == 429:
+                wait = 2 ** attempt  # 1s, 2s, 4s
+                await asyncio.sleep(wait)
+                continue
+            response.raise_for_status()
+            return response.json()["choices"][0]["message"]["content"]
+    raise Exception("Groq rate limit exceeded. Please wait a moment and try again.")

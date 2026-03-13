@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     QDRANT_COLLECTION: str = "code_chunks"
 
     GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_MODEL: str = "llama-3.1-8b-instant"
 
     NOMIC_API_KEY: str = ""
     EMBEDDING_MODEL: str = "nomic-embed-text-v1.5"

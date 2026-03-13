@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { chatAPI } from '../api/client'
 import ReactMarkdown from 'react-markdown'
-import { Send, Bot, User, FileCode } from 'lucide-react'
+import { Send, Bot, User, FileCode, Trash2 } from 'lucide-react'
 
 const SUGGESTIONS = [
   { label: 'Architecture',   text: 'What is the main entry point and how is the app structured?' },
@@ -9,6 +9,36 @@ const SUGGESTIONS = [
   { label: 'Error Handling', text: 'How does this codebase handle errors and exceptions?' },
   { label: 'API Routes',     text: 'What are the main API endpoints or routes defined?' },
 ]
+
+const MD_COMPONENTS = {
+  code({ node, inline, className, children, ...props }) {
+    return inline ? (
+      <code style={{
+        background: 'var(--bg-elevated)',
+        padding: '2px 6px',
+        borderRadius: 4,
+        fontSize: 12,
+        fontFamily: 'var(--font-code)',
+        color: 'var(--accent-bright)'
+      }} {...props}>{children}</code>
+    ) : (
+      <pre style={{
+        background: 'var(--bg-base)',
+        padding: '12px 16px',
+        borderRadius: 8,
+        overflow: 'auto',
+        fontSize: 12,
+        fontFamily: 'var(--font-code)',
+        margin: '8px 0'
+      }}>
+        <code {...props}>{children}</code>
+      </pre>
+    )
+  },
+  p({ children }) {
+    return <div style={{ margin: '4px 0', lineHeight: 1.6 }}>{children}</div>
+  }
+}
 
 export default function ChatPanel({ repoId, repoName }) {
   const [messages, setMessages]   = useState([])
@@ -21,11 +51,9 @@ export default function ChatPanel({ repoId, repoName }) {
   const prevLengthRef   = useRef(0)
   const lastMsgRef      = useRef(null)
 
-  // Scroll to TOP of the newest message, not bottom of container
   useEffect(() => {
     if (messages.length > 0 && messages.length !== prevLengthRef.current) {
       prevLengthRef.current = messages.length
-      // Small delay so the DOM has painted the new message
       setTimeout(() => {
         if (lastMsgRef.current) {
           lastMsgRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -34,7 +62,6 @@ export default function ChatPanel({ repoId, repoName }) {
     }
   }, [messages.length])
 
-  // Auto-resize textarea
   useEffect(() => {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
@@ -42,12 +69,32 @@ export default function ChatPanel({ repoId, repoName }) {
     }
   }, [input])
 
-  // Reset on repo change
   useEffect(() => {
+    if (!repoId) return
+    const saved = localStorage.getItem(`chat_${repoId}`)
+    if (saved) {
+      const { messages: savedMessages, sessionId: savedSession } = JSON.parse(saved)
+      setMessages(savedMessages || [])
+      setSessionId(savedSession || null)
+      prevLengthRef.current = savedMessages?.length || 0
+    } else {
+      setMessages([])
+      setSessionId(null)
+      prevLengthRef.current = 0
+    }
+  }, [repoId])
+
+  useEffect(() => {
+    if (!repoId || messages.length === 0) return
+    localStorage.setItem(`chat_${repoId}`, JSON.stringify({ messages, sessionId }))
+  }, [messages, sessionId, repoId])
+
+  const clearChat = () => {
     setMessages([])
     setSessionId(null)
+    localStorage.removeItem(`chat_${repoId}`)
     prevLengthRef.current = 0
-  }, [repoId])
+  }
 
   const send = async (text) => {
     const msg = (text || input).trim()
@@ -118,15 +165,9 @@ export default function ChatPanel({ repoId, repoName }) {
                 <div className="msg-bubble-user">{msg.content}</div>
               ) : (
                 <div className="msg-bubble-ai">
-                  <ReactMarkdown
-                    components={{
-                      code({ node, inline, children, ...props }) {
-                        return inline
-                          ? <code {...props}>{children}</code>
-                          : <pre><code {...props}>{children}</code></pre>
-                      }
-                    }}
-                  >{msg.content}</ReactMarkdown>
+                  <ReactMarkdown components={MD_COMPONENTS}>
+                    {msg.content}
+                  </ReactMarkdown>
                 </div>
               )}
               {msg.referenced_files?.length > 0 && (
@@ -156,6 +197,20 @@ export default function ChatPanel({ repoId, repoName }) {
       </div>
 
       <div className="chat-input-area">
+        {messages.length > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
+            <button onClick={clearChat}
+              style={{
+                background: 'none', border: '1px solid var(--border)',
+                color: 'var(--text-muted)', borderRadius: 6,
+                padding: '3px 10px', cursor: 'pointer',
+                display: 'flex', alignItems: 'center', gap: 4,
+                fontSize: 11, fontFamily: 'var(--font-ui)'
+              }}>
+              <Trash2 size={11} /> Clear chat
+            </button>
+          </div>
+        )}
         <div className="chat-input-box">
           <textarea
             ref={textareaRef}

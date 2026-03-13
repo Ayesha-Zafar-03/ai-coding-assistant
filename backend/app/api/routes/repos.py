@@ -1,8 +1,10 @@
 ﻿import uuid
 import zipfile
 import tempfile
+import re
 import os
 from datetime import datetime
+from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException, File, UploadFile
 from app.db.database import get_db
 from app.schemas.schemas import RepoIngestRequest, RepoResponse, RepoStatusResponse
@@ -50,7 +52,6 @@ async def upload_zip(
     if not file.filename.endswith('.zip'):
         raise HTTPException(status_code=400, detail="Only ZIP files allowed")
 
-    # Save ZIP to temp directory
     tmp_dir = tempfile.mkdtemp(prefix="zip_")
     zip_path = os.path.join(tmp_dir, file.filename)
 
@@ -58,13 +59,11 @@ async def upload_zip(
         content = await file.read()
         f.write(content)
 
-    # Extract ZIP
     extract_path = os.path.join(tmp_dir, "repo")
     os.makedirs(extract_path, exist_ok=True)
     with zipfile.ZipFile(zip_path, 'r') as z:
         z.extractall(extract_path)
 
-    # Create repo doc
     repo_id = str(uuid.uuid4())
     name = file.filename.replace('.zip', '')
     repo_doc = {
@@ -91,6 +90,15 @@ async def upload_zip(
     )
 
 
+@router.get("/")
+async def list_repos():
+    db = get_db()
+    repos = await db.repositories.find().to_list(100)
+    for repo in repos:
+        repo["id"] = repo.pop("_id")
+    return repos
+
+
 @router.get("/{repo_id}/status", response_model=RepoStatusResponse)
 async def get_repo_status(repo_id: str):
     db = get_db()
@@ -115,15 +123,6 @@ async def get_repo_status(repo_id: str):
     )
 
 
-@router.get("/")
-async def list_repos():
-    db = get_db()
-    repos = await db.repositories.find().to_list(100)
-    for repo in repos:
-        repo["id"] = repo.pop("_id")
-    return repos
-
-
 @router.delete("/{repo_id}")
 async def delete_repo(repo_id: str):
     db = get_db()
@@ -144,6 +143,8 @@ async def embed_repo(repo_id: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=404, detail="Repository not found")
     background_tasks.add_task(embed_and_store_chunks, repo_id, db)
     return {"message": "Embedding started", "repo_id": repo_id}
+
+
 @router.get("/{repo_id}/file")
 async def get_file_content(repo_id: str, file_path: str):
     db = get_db()
@@ -155,7 +156,158 @@ async def get_file_content(repo_id: str, file_path: str):
         raise HTTPException(status_code=404, detail="File not found")
     return {
         "file_path": file["file_path"],
-        "language": file.get("language", ""),
-        "content": file.get("raw_content", ""),
+        "language":  file.get("language", ""),
+        "content":   file.get("raw_content", ""),
         "line_count": file.get("line_count", 0)
+    }
+
+
+@router.get("/{repo_id}/graph")
+async def get_dependency_graph(repo_id: str):
+    db = get_db()
+
+    files = await db.code_files.find({"repo_id": repo_id}).to_list(length=2000)
+
+    if not files:
+        raise HTTPException(status_code=404, detail="No files found for this repo")
+
+    path_map = {}
+    for f in files:
+        path = f.get("file_path", "")
+        stem = path.split("/")[-1].rsplit(".", 1)[0]
+        path_map[stem] = path
+        path_map[path] = path
+
+    nodes = []
+    edges = []
+    seen_edges = set()
+
+    for f in files:
+        path = f.get("file_path", "")
+        if not path:
+            continue
+
+        nodes.append({"id": path, "label": path.split("/")[-1]})
+
+        raw = f.get("raw_content", "") or ""
+        imports = extract_imports(raw, path)
+
+        for imp in imports:
+            target = resolve_import(imp, path, path_map, files)
+            if target and target != path:
+                edge_key = f"{path}-->{target}"
+                if edge_key not in seen_edges:
+                    seen_edges.add(edge_key)
+                    edges.append({"source": path, "target": target})
+
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "node_count": len(nodes),
+        "edge_count": len(edges)
+    }
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def extract_imports(content: str, file_path: str) -> list:
+    imports = []
+
+    if file_path.endswith(".py"):
+        for m in re.finditer(
+            r'^(?:from\s+([\w.]+)\s+import|import\s+([\w.,\s]+))',
+            content, re.MULTILINE
+        ):
+            raw = m.group(1) or m.group(2)
+            if raw:
+                for part in raw.split(","):
+                    part = part.strip().split(" ")[0]
+                    if part:
+                        imports.append(part.strip())
+
+    elif file_path.endswith((".js", ".jsx", ".ts", ".tsx")):
+        for m in re.finditer(
+            r'''(?:import\s+.*?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]''',
+            content
+        ):
+            imports.append(m.group(1))
+
+    return imports
+
+
+def resolve_import(imp: str, source_path: str, path_map: dict, all_files: list) -> Optional[str]:
+    all_paths = [f.get("file_path", "") for f in all_files]
+
+    # ── Python dotted imports e.g. "app.core.config" ──────────────────────────
+    if "." in imp and not imp.startswith("."):
+        as_path = imp.replace(".", "/")
+        for ext in [".py", "/__init__.py"]:
+            for p in all_paths:
+                if p.endswith(as_path + ext) or p.endswith("/" + as_path + ext):
+                    return p
+        # Fallback: match just the last segment
+        last = imp.split(".")[-1]
+        for p in all_paths:
+            if p.endswith(f"/{last}.py") or p.endswith(f"/{last}/__init__.py"):
+                return p
+
+    # ── Relative JS/TS imports e.g. "./utils" or "../components/Button" ───────
+    if imp.startswith("."):
+        source_dir = "/".join(source_path.split("/")[:-1])
+        parts = (source_dir + "/" + imp).split("/")
+        resolved = []
+        for p in parts:
+            if p == "..":
+                if resolved:
+                    resolved.pop()
+            elif p != ".":
+                resolved.append(p)
+        base = "/".join(resolved)
+        for ext in ["", ".py", ".js", ".jsx", ".ts", ".tsx",
+                    "/index.js", "/index.ts", "/index.jsx", "/index.tsx"]:
+            if (base + ext) in all_paths:
+                return base + ext
+        return None
+
+    # ── Direct match ───────────────────────────────────────────────────────────
+    if imp in path_map:
+        return path_map[imp]
+
+    # ── Short stem match e.g. "config" → "project/app/config.py" ─────────────
+    short = imp.split("/")[-1]
+    matches = [
+        p for p in all_paths
+        if p.split("/")[-1].rsplit(".", 1)[0] == short
+    ]
+
+    if len(matches) == 1:
+        return matches[0]
+
+    if len(matches) > 1:
+        source_dir = "/".join(source_path.split("/")[:-1])
+        for m in matches:
+            if "/".join(m.split("/")[:-1]) == source_dir:
+                return m
+        return matches[0]
+
+    return None
+# ── Add this endpoint to repos.py (after the /file endpoint) ─────────────────
+# Place it before the /graph endpoint
+
+@router.get("/{repo_id}/files")
+async def list_repo_files(repo_id: str):
+    """Return a flat list of all file paths indexed for this repo."""
+    db = get_db()
+    files = await db.code_files.find(
+        {"repo_id": repo_id},
+        {"file_path": 1, "language": 1, "line_count": 1}
+    ).to_list(length=5000)
+
+    if not files:
+        raise HTTPException(status_code=404, detail="No files found for this repo")
+
+    return {
+        "repo_id": repo_id,
+        "files": [f["file_path"] for f in files],
+        "count": len(files)
     }
